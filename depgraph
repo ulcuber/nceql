@@ -4,9 +4,11 @@ Package Dependency Navigator - A tool to explore Gentoo package dependencies
 with ncdu-style navigation.
 """
 
+import argparse
 import logging
 import pickle
 import subprocess
+import datetime
 import re
 import sys
 import os
@@ -33,23 +35,39 @@ class ViewType(IntEnum):
 class Package:
     cp: str
     version: str
+    revision: str
     dependencies_count: int = 0
+    duration: int = 0
+    duration_sum: int = 0
     dependencies: List["Dependency"] = field(default_factory=list)
 
     @property
     def cpv(self) -> str:
-        return f"{self.cp}-{self.version}"
+        rev = f"-{self.revision}" if self.revision else ""
+        return f"{self.cp}-{self.version}{rev}"
+
+    @property
+    def human_duration(self) -> str:
+        duration = str(datetime.timedelta(seconds=self.duration))
+        total = str(datetime.timedelta(seconds=self.duration_sum))
+        return f"{duration} of {total}"
+
 
 @dataclass
 class Dependency:
     cp: str
-    version: str
+    fullversion: str
     depth: int
+    duration: int = 0
     filtered_depend_count: int = 1
 
     @property
     def cpv(self) -> str:
-        return f"{self.cp}-{self.version}"
+        return f"{self.cp}-{self.fullversion}"
+
+    @property
+    def human_duration(self) -> str:
+        return str(datetime.timedelta(seconds=self.duration))
 
 
 @dataclass
@@ -61,7 +79,7 @@ class State:
 
 class Parser:
     EQUERY_LIST_SEPARATOR = "|"
-    EQUERY_LIST_PLACEHOLDERS = ["$cp", "$version", "$repo"]
+    EQUERY_LIST_PLACEHOLDERS = ["$cp", "$version", "$revision", "$repo"]
     EQUERY_LIST_SET_PLACEHOLDERS = ["$cp"]
 
     def __init__(self, atom: str):
@@ -78,6 +96,22 @@ class Parser:
         self.dependencies = {}
         self.world_packages: Dict[str, bool] = {}
         self.installed_packages: set[str] = set()
+        self.durations: Dict[str, int] = {}
+
+    def parse_durations(self, output: str):
+        durations = {}
+
+        for line in output.strip().split("\n"):
+            if not line.strip():
+                continue
+
+            parts = line.strip().split("\t")
+            # date time
+            _, duration, cpv = parts
+            cpv = cpv.split(" ")[1]
+            durations[cpv] = int(duration)
+
+        return durations
 
     def parse_equery_list(self, output: str) -> Dict[str, List[Package]]:
         """Parse equery list output and return overlays with package dictionaries."""
@@ -94,9 +128,19 @@ class Parser:
                 print("Got: ", line)
                 sys.exit(1)
 
-            cp, version, repo = parts
+            cp, version, revision, repo = parts
 
-            pkg = Package(cp=cp, version=version, dependencies_count=0, dependencies=[])
+            pkg = Package(
+                cp=cp,
+                version=version,
+                revision=revision,
+                dependencies_count=0,
+                duration=0,
+                duration_sum=0,
+                dependencies=[],
+            )
+            cpv = pkg.cpv
+            pkg.duration = self.durations.get(cpv, 0)
 
             if repo not in overlays:
                 overlays[repo] = []
@@ -113,7 +157,7 @@ class Parser:
 
             parts = line.split(self.EQUERY_LIST_SEPARATOR)
             if len(parts) != self.equery_list_set_placeholders_count:
-                print(f"Equery list placeholders count mismatch")
+                print(f"Equery list set placeholders count mismatch")
                 print("Expected: ", self.EQUERY_LIST_SET_PLACEHOLDERS)
                 print("Got: ", line)
                 sys.exit(1)
@@ -148,12 +192,14 @@ class Parser:
 
                 dep = Dependency(
                     cp=cp,
-                    version=fullversion,
+                    fullversion=fullversion,
                     depth=depth,
+                    duration=0,
                 )
                 deps.append(dep)
 
                 cpv = dep.cpv
+                dep.duration = self.durations.get(cpv, 0)
 
                 if cpv in self.dependencies:
                     self.dependencies[cpv].filtered_depend_count += 1
@@ -173,6 +219,148 @@ class Parser:
                 dependents.append(match.group(1))
         return dependents
 
+
+class Cache:
+    def __init__(self, base_dir):
+        self.base_dir = base_dir
+        self.overlays_dir = self.base_dir / "overlays"
+
+        self.overlays_dir.mkdir(parents=True, exist_ok=True)
+
+    def get(self, filename):
+        return self.get_path(self.base_dir / filename)
+
+    def get_overlay(self, filename):
+        return self.get_path(self.overlays_dir / filename)
+
+    def get_path(self, path):
+        if os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    data = pickle.load(f)
+                    print(f"Loaded cache from {path}")
+                    return data
+            except Exception as e:
+                print(f"Error loading cache: {e}", file=sys.stderr)
+                traceback.print_tb(e.__traceback__)
+
+        return None
+
+    def set(self, filename, content):
+        return self.set_path(self.base_dir / filename, content)
+
+    def set_overlay(self, filename, content):
+        return self.set_path(self.overlays_dir / filename, content)
+
+    def set_path(self, path, content):
+        try:
+            with open(path, "wb") as f:
+                pickle.dump(content, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as e:
+            print(f"Error saving cache: {e}", file=sys.stderr)
+            traceback.print_tb(exception.__traceback__)
+
+
+class NavigatorBuilder:
+    def __init__(self, cache: Cache):
+        self.cache = cache
+
+        self.atom = None
+        self.parser = None
+        self.durations = None
+        self.overlays = None
+
+    def with_atom(self, atom: str):
+        self.atom = atom
+        self.parser = Parser(atom)
+
+        return self
+
+    def build_durations(self, cache: bool = True):
+        if cache:
+            self.durations = self.cache.get("emlop")
+
+        if self.durations is not None:
+            self.parser.durations = self.durations
+            return self
+
+        self.durations = self.parser.parse_durations(
+            command(["sudo", "emlop", "log", "--duration", "s"], fatal=True)
+        )
+        self.parser.durations = self.durations
+        self.cache.set("emlop", self.durations)
+
+        return self
+
+    def build_world(self):
+        with open(Path("/var/lib/portage/world"), "r") as f:
+            self.parser.world_packages = {
+                line.strip(): True for line in f if line.strip()
+            }
+
+        return self
+
+    def build_overlays(self, cache: bool = True):
+        if cache:
+            self.overlays = self.cache.get_overlay(self.atom)
+
+        if self.overlays is not None:
+            return self
+
+        self.build_durations(cache)
+        self.overlays = self.parser.parse_equery_list(
+            command(
+                ["equery", "list", "--format", self.parser.equery_list_tmpl, self.atom],
+                fatal=True,
+            )
+        )
+
+        self.parser.installed_packages = self.parser.parse_equery_list_to_set(
+            command(
+                [
+                    "equery",
+                    "list",
+                    "--format",
+                    self.parser.equery_list_set_tmpl,
+                    self.atom,
+                ],
+                fatal=True,
+            )
+        )
+
+        for overlay_name, overlay in self.overlays.items():
+            print(
+                f"Fetching dependencies of {len(overlay)} packages from {overlay_name}..."
+            )
+            for pkg in overlay:
+                deps_output = command(["equery", "g", "--linear", pkg.cpv])
+                if not deps_output:
+                    continue
+
+                deps = self.parser.parse_dependency_graph(deps_output)
+                deps = sorted(deps, key=attrgetter("duration"), reverse=True)
+
+                pkg.dependencies = deps
+                pkg.dependencies_count = len(deps)
+
+        for overlay in self.overlays.values():
+            for pkg in overlay:
+                total_duration = pkg.duration
+                for dep in pkg.dependencies:
+                    dep.filtered_depend_count = self.parser.dependencies[
+                        dep.cpv
+                    ].filtered_depend_count
+                    total_duration += dep.duration
+                pkg.duration_sum = total_duration
+
+        self.cache.set_overlay(self.atom, self.overlays)
+
+        return self
+
+    def create(self, sort: str):
+        return PackageNavigator(self.atom, self.overlays, self.durations, sort)
+
+
 class PackageNavigator:
     TITLE_LINE = 0
     HEADER_LINE = 1
@@ -186,10 +374,17 @@ class PackageNavigator:
     SELECTED_COLOR_PAIR = 4
     CONTENT_COLOR_PAIR = 5
 
-    def __init__(self, atom: str, overlays: Dict[str, List[Package]], durations: Dict[str, str]):
+    def __init__(
+        self,
+        atom: str,
+        overlays: Dict[str, List[Package]],
+        durations: Dict[str, str],
+        sort: str,
+    ):
         self.atom = atom
+        print("Sorting...")
         self.overlays: Dict[str, List[Package]] = {
-            name: (sorted(overlay, key=attrgetter("dependencies_count"), reverse=True))
+            name: (sorted(overlay, key=attrgetter(sort), reverse=True))
             for name, overlay in overlays.items()
         }
         self.overlay_keys = list(self.overlays.keys())
@@ -207,7 +402,7 @@ class PackageNavigator:
         self.items_length = 0
 
     def duration(self, cpv: str):
-        return self.durations.get(cpv)
+        return self.durations.get(cpv, 0)
 
     @property
     def max_content_y(self):
@@ -282,7 +477,10 @@ class PackageNavigator:
             scrolled,
             [60, 20, 20],
             ["Package", "Installed dependencies", "Duration, h:m:s"],
-            [[p.cpv, p.dependencies_count, self.duration(p.cpv)] for p in self.overlays[self.overlay]],
+            [
+                [p.cpv, p.dependencies_count, p.human_duration]
+                for p in self.overlays[self.overlay]
+            ],
         )
 
     def draw_equery_depgraph_view(self, first_render: bool, scrolled: bool):
@@ -295,7 +493,7 @@ class PackageNavigator:
             [60, 6, 20, 14],
             ["Package", "Depth", f"Dependants in {self.atom}", "Duration, h:m:s"],
             [
-                [p.cpv, p.depth, p.filtered_depend_count, self.duration(p.cpv)]
+                [p.cpv, p.depth, p.filtered_depend_count, p.human_duration]
                 for p in self.package.dependencies
             ],
         )
@@ -478,124 +676,60 @@ class PackageNavigator:
             # None - skip
 
 
-def get_overlays(atom: str):
-    parser = Parser(atom)
-
-    # with open(Path("/var/lib/portage/world"), 'r') as f:
-    #     parser.world_packages = {line.strip(): True for line in f if line.strip()}
-
-    overlays: dict = None
-
+def command(cmd: list, fatal: bool = False):
     try:
         result = subprocess.run(
-            ["equery", "list", "--format", parser.equery_list_tmpl, atom],
+            cmd,
             capture_output=True,
             text=True,
             check=True,
         )
-        overlays = parser.parse_equery_list(result.stdout)
+        return result.stdout
     except subprocess.CalledProcessError as e:
-        print(f"Error executing equery: {e}", file=sys.stderr)
-        sys.exit(1)
+        cmd_str = " ".join(cmd)
+        print(f"Error executing {cmd_str}: {e}", file=sys.stderr)
+        if fatal:
+            sys.exit(1)
 
-    try:
-        result = subprocess.run(
-            ["equery", "list", "--format", parser.equery_list_set_tmpl, "@installed"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        parser.installed_packages = parser.parse_equery_list_to_set(result.stdout)
-    except subprocess.CalledProcessError as e:
-        print(f"Error executing equery: {e}", file=sys.stderr)
-        sys.exit(1)
 
-    for overlay_name, overlay in overlays.items():
-        print(
-            f"Fetching dependencies of {len(overlay)} packages from {overlay_name}..."
-        )
-        for pkg in overlay:
-            try:
-                dep_result = subprocess.run(
-                    ["equery", "g", "--linear", pkg.cpv],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                deps = parser.parse_dependency_graph(dep_result.stdout)
-                pkg.dependencies = deps
-                pkg.dependencies_count = len(deps)
-            except subprocess.CalledProcessError as e:
-                print(
-                    f"Warning: Could not get dependencies for {pkg.cpv}: {e}",
-                    file=sys.stderr,
-                )
+def get_args():
+    parser = argparse.ArgumentParser(
+        description="NCursesEQueryList with emlop compilation time"
+    )
 
-    for overlay in overlays.values():
-        for pkg in overlay:
-            for dep in pkg.dependencies:
-                dep.filtered_depend_count = parser.dependencies[
-                    dep.cpv
-                ].filtered_depend_count
+    parser.add_argument(
+        "atom",
+        help="@selected, @installed, etc",
+    )
+    parser.add_argument(
+        "--sort",
+        type=str,
+        default="dependencies_count",
+        choices=["dependencies_count", "duration", "duration_sum"],
+        help="Field to sort by",
+    )
+    parser.add_argument("--cache", action=argparse.BooleanOptionalAction, default=True)
 
-    return overlays
+    return parser.parse_args()
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: depgraph <atom>")
-        print("Example: depgraph @selected")
-        sys.exit(1)
-
-    atom = sys.argv[1]
-    overlays: dict = None
-    durations: dict = None
+    args = get_args()
 
     cache_dir = Path.home() / ".cache" / "nceql"
+    cache = Cache(cache_dir)
 
     logging.basicConfig(
         filename=cache_dir / "error.log",
         level=logging.ERROR,
     )
 
-    overlays_dir = cache_dir / "overlays"
-    cache_file = overlays_dir / atom
-    if os.path.exists(cache_file):
-        try:
-            with open(cache_file, "rb") as f:
-                overlays = pickle.load(f)
-                print(f"Loaded overlays from {cache_file}")
-        except Exception as e:
-            print(f"Error loading cache: {e}", file=sys.stderr)
-            traceback.print_tb(e.__traceback__)
-
-    durations_cache_file = cache_dir / "emlop"
-    if os.path.exists(durations_cache_file):
-        try:
-            with open(durations_cache_file, "rb") as f:
-                durations = pickle.load(f)
-                print(f"Loaded durations from {durations_cache_file}")
-        except Exception as e:
-            print(f"Error loading durations cache: {e}", file=sys.stderr)
-            traceback.print_tb(e.__traceback__)
-
-    if overlays is None:
-        overlays = get_overlays(atom)
-
-        try:
-            overlays_dir.mkdir(parents=True, exist_ok=True)
-            with open(cache_file, "wb") as f:
-                pickle.dump(overlays, f, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception as e:
-            print(f"Error saving cache: {e}", file=sys.stderr)
-            traceback.print_tb(exception.__traceback__)
-
-    if durations is None:
-        print("No durations cache. Run `sudo ./emlop`", file=sys.stderr)
-        sys.exit(1)
-
-    print("Sorting...")
-    navigator = PackageNavigator(atom, overlays, durations)
+    navigator = (
+        NavigatorBuilder(cache)
+        .with_atom(args.atom)
+        .build_overlays(args.cache)
+        .create(args.sort)
+    )
     curses.wrapper(navigator.main_loop)
 
 
