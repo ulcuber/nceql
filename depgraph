@@ -4,6 +4,7 @@ Package Dependency Navigator - A tool to explore Gentoo package dependencies
 with ncdu-style navigation.
 """
 
+import logging
 import pickle
 import subprocess
 import re
@@ -30,16 +31,25 @@ class ViewType(IntEnum):
 
 @dataclass
 class Package:
-    cpv: str
+    cp: str
+    version: str
     dependencies_count: int = 0
     dependencies: List["Dependency"] = field(default_factory=list)
 
+    @property
+    def cpv(self) -> str:
+        return f"{self.cp}-{self.version}"
 
 @dataclass
 class Dependency:
-    cpv: str
+    cp: str
+    version: str
     depth: int
     filtered_depend_count: int = 1
+
+    @property
+    def cpv(self) -> str:
+        return f"{self.cp}-{self.version}"
 
 
 @dataclass
@@ -51,7 +61,7 @@ class State:
 
 class Parser:
     EQUERY_LIST_SEPARATOR = "|"
-    EQUERY_LIST_PLACEHOLDERS = ["$cpv", "$repo"]
+    EQUERY_LIST_PLACEHOLDERS = ["$cp", "$version", "$repo"]
     EQUERY_LIST_SET_PLACEHOLDERS = ["$cp"]
 
     def __init__(self, atom: str):
@@ -84,9 +94,9 @@ class Parser:
                 print("Got: ", line)
                 sys.exit(1)
 
-            cpv, repo = parts
+            cp, version, repo = parts
 
-            pkg = Package(cpv=cpv, dependencies_count=0, dependencies=[])
+            pkg = Package(cp=cp, version=version, dependencies_count=0, dependencies=[])
 
             if repo not in overlays:
                 overlays[repo] = []
@@ -127,7 +137,7 @@ class Parser:
 
             match = re.search(r"\s+\[\s*(\d+)\]\s+([\w\-/]+)-([\-\d\.\w_]+)", line)
             if match:
-                depth, cp, fullverion = match.groups()
+                depth, cp, fullversion = match.groups()
 
                 # skip self
                 if int(depth) == 0:
@@ -136,13 +146,14 @@ class Parser:
                 if cp not in self.installed_packages:
                     continue
 
-                cpv = f"{cp}-{fullverion}"
-
                 dep = Dependency(
-                    cpv=cpv,
+                    cp=cp,
+                    version=fullversion,
                     depth=depth,
                 )
                 deps.append(dep)
+
+                cpv = dep.cpv
 
                 if cpv in self.dependencies:
                     self.dependencies[cpv].filtered_depend_count += 1
@@ -162,7 +173,6 @@ class Parser:
                 dependents.append(match.group(1))
         return dependents
 
-
 class PackageNavigator:
     TITLE_LINE = 0
     HEADER_LINE = 1
@@ -176,7 +186,7 @@ class PackageNavigator:
     SELECTED_COLOR_PAIR = 4
     CONTENT_COLOR_PAIR = 5
 
-    def __init__(self, atom: str, overlays: Dict[str, List[Package]]):
+    def __init__(self, atom: str, overlays: Dict[str, List[Package]], durations: Dict[str, str]):
         self.atom = atom
         self.overlays: Dict[str, List[Package]] = {
             name: (sorted(overlay, key=attrgetter("dependencies_count"), reverse=True))
@@ -184,6 +194,7 @@ class PackageNavigator:
         }
         self.overlay_keys = list(self.overlays.keys())
         self.overlays_length = len(self.overlay_keys)
+        self.durations = durations
 
         self.stack = [State(view_type=ViewType.OVERLAYS)]
         self._breadcrumbs = [self.atom]
@@ -194,6 +205,9 @@ class PackageNavigator:
         self.prev_view_type = ViewType.EMPTY
         self.prev_scroll_offset = 0
         self.items_length = 0
+
+    def duration(self, cpv: str):
+        return self.durations.get(cpv)
 
     @property
     def max_content_y(self):
@@ -266,9 +280,9 @@ class PackageNavigator:
         self.draw_table(
             first_render,
             scrolled,
-            [60, 20],
-            ["Package", "Installed dependencies"],
-            [[p.cpv, p.dependencies_count] for p in self.overlays[self.overlay]],
+            [60, 20, 20],
+            ["Package", "Installed dependencies", "Duration, h:m:s"],
+            [[p.cpv, p.dependencies_count, self.duration(p.cpv)] for p in self.overlays[self.overlay]],
         )
 
     def draw_equery_depgraph_view(self, first_render: bool, scrolled: bool):
@@ -278,10 +292,10 @@ class PackageNavigator:
         self.draw_table(
             first_render,
             scrolled,
-            [60, 6, 20],
-            ["Package", "Depth", f"Dependants in {self.atom}"],
+            [60, 6, 20, 14],
+            ["Package", "Depth", f"Dependants in {self.atom}", "Duration, h:m:s"],
             [
-                [p.cpv, p.depth, p.filtered_depend_count]
+                [p.cpv, p.depth, p.filtered_depend_count, self.duration(p.cpv)]
                 for p in self.package.dependencies
             ],
         )
@@ -347,7 +361,7 @@ class PackageNavigator:
         elif state.view_type == ViewType.EQUERY_DEPGRAPH:
             self.draw_equery_depgraph_view(*params)
 
-        status_line = f"{state.selected_index + 1}/{self.items_length} ^{state.scroll_offset} | h:Back/Up  j/k:Move  l:Enter  q:Quit"
+        status_line = f"{state.selected_index + 1}/{self.items_length} ^{state.scroll_offset} | h:Back  j/k:Move  l:Enter  g:Top q:Quit"
         self.stdscr.addstr(
             self.height - self.height_offset,
             0,
@@ -400,6 +414,10 @@ class PackageNavigator:
                 self._breadcrumbs = self._breadcrumbs[:-2]
                 return True
         elif key == ord("r"):
+            return True
+        elif key == ord("g"):
+            state.selected_index = 0
+            state.scroll_offset = 0
             return True
         elif key == -1:
             # No key pressed, continue
@@ -531,9 +549,17 @@ def main():
 
     atom = sys.argv[1]
     overlays: dict = None
+    durations: dict = None
 
-    cache_dir = Path.home() / ".cache" / "nceql" / "overlays"
-    cache_file = cache_dir / atom
+    cache_dir = Path.home() / ".cache" / "nceql"
+
+    logging.basicConfig(
+        filename=cache_dir / "error.log",
+        level=logging.ERROR,
+    )
+
+    overlays_dir = cache_dir / "overlays"
+    cache_file = overlays_dir / atom
     if os.path.exists(cache_file):
         try:
             with open(cache_file, "rb") as f:
@@ -543,19 +569,33 @@ def main():
             print(f"Error loading cache: {e}", file=sys.stderr)
             traceback.print_tb(e.__traceback__)
 
+    durations_cache_file = cache_dir / "emlop"
+    if os.path.exists(durations_cache_file):
+        try:
+            with open(durations_cache_file, "rb") as f:
+                durations = pickle.load(f)
+                print(f"Loaded durations from {durations_cache_file}")
+        except Exception as e:
+            print(f"Error loading durations cache: {e}", file=sys.stderr)
+            traceback.print_tb(e.__traceback__)
+
     if overlays is None:
         overlays = get_overlays(atom)
 
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            overlays_dir.mkdir(parents=True, exist_ok=True)
             with open(cache_file, "wb") as f:
                 pickle.dump(overlays, f, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as e:
             print(f"Error saving cache: {e}", file=sys.stderr)
             traceback.print_tb(exception.__traceback__)
 
+    if durations is None:
+        print("No durations cache. Run `sudo ./emlop`", file=sys.stderr)
+        sys.exit(1)
+
     print("Sorting...")
-    navigator = PackageNavigator(atom, overlays)
+    navigator = PackageNavigator(atom, overlays, durations)
     curses.wrapper(navigator.main_loop)
 
 
